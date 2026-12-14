@@ -46,6 +46,7 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
         "aria-owns"
     };
 
+    private static readonly HtmlNormalizationOptions _defaults = new();
     private readonly IAngleSharpParser _angleSharpParser;
 
     public HtmlNormalizer(IAngleSharpParser angleSharpParser)
@@ -59,7 +60,7 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
         if (string.IsNullOrWhiteSpace(html))
             return string.Empty;
 
-        options ??= new HtmlNormalizationOptions();
+        options ??= _defaults;
         string input = StripBom(html);
         string normalized = LooksLikeDocument(input)
             ? await NormalizeDocument(input, options, cancellationToken).NoSync()
@@ -135,24 +136,26 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
             }
         }
 
-        NormalizeNode(root, options, preserveWhitespace: false, cancellationToken);
+        List<(string Name, string Value)>? attributes = null;
+        NormalizeNode(root, options, false, ref attributes, cancellationToken);
     }
 
     private static void NormalizeNode(INode node, HtmlNormalizationOptions options, bool preserveWhitespace,
-        CancellationToken cancellationToken)
+        ref List<(string Name, string Value)>? attributes, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         if (node is IElement element)
         {
             preserveWhitespace |= WhitespaceSensitiveElements.Contains(element.LocalName);
-            NormalizeAttributes(element, options);
+            NormalizeAttributes(element, options, ref attributes);
         }
 
-        INode? nextSibling;
-        for (INode? child = node.FirstChild; child is not null; child = nextSibling)
+        // Walking backwards keeps indexes valid when comments or whitespace are removed.
+        INodeList children = node.ChildNodes;
+        for (int i = children.Length - 1; i >= 0; i--)
         {
-            nextSibling = child.NextSibling;
+            INode child = children[i];
             if (options.RemoveComments && child.NodeType == NodeType.Comment)
             {
                 node.RemoveChild(child);
@@ -166,14 +169,20 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
                 continue;
             }
 
-            NormalizeNode(child, options, preserveWhitespace, cancellationToken);
+            NormalizeNode(child, options, preserveWhitespace, ref attributes, cancellationToken);
         }
     }
 
-    private static void NormalizeAttributes(IElement element, HtmlNormalizationOptions options)
+    private static void NormalizeAttributes(IElement element, HtmlNormalizationOptions options,
+        ref List<(string Name, string Value)>? scratch)
     {
-        foreach (IAttr attribute in element.Attributes.ToArray())
+        INamedNodeMap attributes = element.Attributes;
+        bool sorted = true;
+        bool canSort = options.SortAttributes;
+        string? nextName = null;
+        for (int i = attributes.Length - 1; i >= 0; i--)
         {
+            IAttr attribute = attributes[i]!;
             bool remove = options.RemoveAttributes.Contains(attribute.Name) ||
                           options.RemoveNonceAttributes &&
                           attribute.Name.Equals("nonce", StringComparison.OrdinalIgnoreCase) ||
@@ -185,20 +194,33 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
                           IdReferenceAttributes.Contains(attribute.Name);
 
             if (remove)
+            {
                 element.RemoveAttribute(attribute.Name);
+                continue;
+            }
+
+            canSort &= attribute.NamespaceUri is null;
+            if (canSort && nextName is not null && string.CompareOrdinal(attribute.Name, nextName) > 0)
+                sorted = false;
+            nextName = attribute.Name;
         }
 
-        if (!options.SortAttributes || element.Attributes.Length < 2 ||
-            element.Attributes.Any(static attribute => attribute.NamespaceUri is not null))
+        if (!canSort || sorted)
             return;
 
-        var attributes = element.Attributes.Select(static attribute => (attribute.Name, attribute.Value))
-                                .OrderBy(static attribute => attribute.Name, StringComparer.Ordinal).ToArray();
+        scratch ??= new List<(string Name, string Value)>(attributes.Length);
+        scratch.Clear();
+        for (int i = 0; i < attributes.Length; i++)
+        {
+            IAttr attribute = attributes[i]!;
+            scratch.Add((attribute.Name, attribute.Value));
+        }
 
-        foreach ((string name, _) in attributes)
+        scratch.Sort(static (x, y) => string.CompareOrdinal(x.Name, y.Name));
+        foreach ((string name, _) in scratch)
             element.RemoveAttribute(name);
 
-        foreach ((string name, string value) in attributes)
+        foreach ((string name, string value) in scratch)
             element.SetAttribute(name, value);
     }
 
