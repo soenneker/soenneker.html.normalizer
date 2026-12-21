@@ -1,12 +1,10 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-using System.Globalization;
-using System.IO;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AngleSharp;
 using AngleSharp.Dom;
 using AngleSharp.Html;
 using AngleSharp.Html.Dom;
@@ -22,7 +20,6 @@ using Soenneker.Html.Normalizer.Options;
 
 namespace Soenneker.Html.Normalizer;
 
-/// <inheritdoc cref="IHtmlNormalizer" />
 public sealed class HtmlNormalizer : IHtmlNormalizer
 {
     private static readonly HashSet<string> WhitespaceSensitiveElements = new(StringComparer.OrdinalIgnoreCase)
@@ -49,6 +46,7 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
 
     private static readonly HtmlNormalizationOptions _defaults = new();
     private readonly IAngleSharpParser _angleSharpParser;
+    private IElement? _emptyBody;
 
     public HtmlNormalizer(IAngleSharpParser angleSharpParser)
     {
@@ -91,7 +89,7 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
         HtmlParser parser = await _angleSharpParser.Get(cancellationToken).NoSync();
         IHtmlDocument document = await parser.ParseDocumentAsync(html, cancellationToken).NoSync();
         NormalizeDom(document, options, cancellationToken);
-        return Serialize(document, html.Length);
+        return document.ToHtml(HtmlMarkupFormatter.Instance);
     }
 
     private async ValueTask<string> NormalizeFragment(string html, HtmlNormalizationOptions options,
@@ -99,11 +97,26 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
     {
         HtmlParser parser = await _angleSharpParser.Get(AngleSharpContextType.Fast, cancellationToken).NoSync();
         cancellationToken.ThrowIfCancellationRequested();
-        IHtmlDocument document = parser.ParseDocument("<body></body>");
-        IElement context = document.Body ?? document.CreateElement("body");
+        bool reuseBody = options.RemoveSelectors.Count == 0;
+        IElement? context = reuseBody ? Interlocked.Exchange(ref _emptyBody, null) : null;
+        if (context is null)
+        {
+            IHtmlDocument document = parser.ParseDocument("<body></body>");
+            context = document.Body ?? document.CreateElement("body");
+        }
+
         INodeList nodes = parser.ParseFragment(html, context);
 
-        if (nodes.Length == 1)
+        // Reuse AngleSharp's temporary body unless selectors need the original html ancestors.
+        if (reuseBody && nodes.Length > 0 && nodes[0].Parent is IHtmlBodyElement body &&
+            ReferenceEquals(body.ChildNodes, nodes))
+        {
+            // ParseFragment clones the context. Only retain the untouched empty body, never the parsed tree.
+            if (!ReferenceEquals(body.Owner, context.Owner) && !context.HasChildNodes)
+                Interlocked.CompareExchange(ref _emptyBody, context, null);
+            context = body;
+        }
+        else if (nodes.Length == 1)
             context.AppendChild(nodes[0]);
         else if (nodes.Length > 1)
         {
@@ -113,28 +126,20 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
 
         NormalizeDom(context, options, cancellationToken);
 
-        var builder = new StringBuilder(Math.Max(html.Length + 64, 256));
-        using var writer = new StringWriter(builder, CultureInfo.InvariantCulture);
-
-        foreach (INode node in context.ChildNodes)
-            node.ToHtml(writer, HtmlMarkupFormatter.Instance);
-
-        return builder.ToString();
+        return context.InnerHtml;
     }
 
     private static void NormalizeDom(INode root, HtmlNormalizationOptions options, CancellationToken cancellationToken)
     {
-        if (root is IParentNode parent)
+        // Custom selectors must see the tree after style and script removal.
+        bool removeDuringWalk = options.RemoveSelectors.Count == 0;
+        if (!removeDuringWalk && root is IParentNode parent)
         {
             if (options.RemoveStyleElements)
                 RemoveElements(parent.QuerySelectorAll("style"));
 
             if (options.RemoveNonJsonLdScriptElements)
-            {
-                RemoveElements(parent.QuerySelectorAll("script").Where(static script =>
-                    !string.Equals(script.GetAttribute("type")?.Trim(), "application/ld+json",
-                        StringComparison.OrdinalIgnoreCase)));
-            }
+                RemoveElements(parent.QuerySelectorAll("script"), keepJsonLd: true);
 
             foreach (string selector in options.RemoveSelectors)
             {
@@ -143,18 +148,19 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
             }
         }
 
-        List<(string Name, string Value)>? attributes = null;
-        NormalizeNode(root, options, false, ref attributes, cancellationToken);
+        List<IAttr>? attributes = null;
+        NormalizeNode(root, options, removeDuringWalk, false, ref attributes, cancellationToken);
     }
 
-    private static void NormalizeNode(INode node, HtmlNormalizationOptions options, bool preserveWhitespace,
-        ref List<(string Name, string Value)>? attributes, CancellationToken cancellationToken)
+    private static void NormalizeNode(INode node, HtmlNormalizationOptions options, bool removeDuringWalk, bool preserveWhitespace,
+        ref List<IAttr>? attributes, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
         if (node is IElement element)
         {
-            preserveWhitespace |= WhitespaceSensitiveElements.Contains(element.LocalName);
+            if (!preserveWhitespace && options.RemoveInterElementWhitespace)
+                preserveWhitespace = WhitespaceSensitiveElements.Contains(element.LocalName);
             NormalizeAttributes(element, options, ref attributes);
         }
 
@@ -176,21 +182,34 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
                 continue;
             }
 
-            NormalizeNode(child, options, preserveWhitespace, ref attributes, cancellationToken);
+            if (child is not IElement childElement)
+                continue;
+
+            if (removeDuringWalk && (options.RemoveStyleElements && childElement.LocalName == "style" ||
+                options.RemoveNonJsonLdScriptElements && childElement.LocalName == "script" && !IsJsonLd(childElement)))
+            {
+                node.RemoveChild(child);
+                continue;
+            }
+
+            NormalizeNode(child, options, removeDuringWalk, preserveWhitespace, ref attributes, cancellationToken);
         }
     }
 
     private static void NormalizeAttributes(IElement element, HtmlNormalizationOptions options,
-        ref List<(string Name, string Value)>? scratch)
+        ref List<IAttr>? scratch)
     {
         INamedNodeMap attributes = element.Attributes;
+        if (attributes.Length == 0)
+            return;
+
         bool sorted = true;
         bool canSort = options.SortAttributes;
         string? nextName = null;
         for (int i = attributes.Length - 1; i >= 0; i--)
         {
             IAttr attribute = attributes[i]!;
-            bool remove = options.RemoveAttributes.Contains(attribute.Name) ||
+            bool remove = options.RemoveAttributes.Count != 0 && options.RemoveAttributes.Contains(attribute.Name) ||
                           options.RemoveNonceAttributes &&
                           attribute.Name.Equals("nonce", StringComparison.OrdinalIgnoreCase) ||
                           options.RemoveBlazorElementReferenceAttributes &&
@@ -215,34 +234,30 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
         if (!canSort || sorted)
             return;
 
-        scratch ??= new List<(string Name, string Value)>(attributes.Length);
+        scratch ??= new List<IAttr>(attributes.Length);
         scratch.Clear();
         for (int i = 0; i < attributes.Length; i++)
-        {
-            IAttr attribute = attributes[i]!;
-            scratch.Add((attribute.Name, attribute.Value));
-        }
+            scratch.Add(attributes[i]!);
 
         scratch.Sort(static (x, y) => string.CompareOrdinal(x.Name, y.Name));
-        foreach ((string name, _) in scratch)
-            element.RemoveAttribute(name);
+        foreach (IAttr attribute in scratch)
+            element.RemoveAttribute(attribute.Name);
 
-        foreach ((string name, string value) in scratch)
-            element.SetAttribute(name, value);
+        foreach (IAttr attribute in scratch)
+            attributes.SetNamedItem(attribute);
     }
 
-    private static void RemoveElements(IEnumerable<IElement> elements)
-    {
-        foreach (IElement element in elements.ToArray())
-            element.Remove();
-    }
+    private static bool IsJsonLd(IElement script) =>
+        script.GetAttribute("type").AsSpan().Trim().Equals("application/ld+json", StringComparison.OrdinalIgnoreCase);
 
-    private static string Serialize(INode node, int originalLength)
+    private static void RemoveElements(IHtmlCollection<IElement> elements, bool keepJsonLd = false)
     {
-        var builder = new StringBuilder(Math.Max(originalLength + 64, 256));
-        using var writer = new StringWriter(builder, CultureInfo.InvariantCulture);
-        node.ToHtml(writer, HtmlMarkupFormatter.Instance);
-        return builder.ToString();
+        for (int i = elements.Length - 1; i >= 0; i--)
+        {
+            IElement element = elements[i];
+            if (!keepJsonLd || !IsJsonLd(element))
+                element.Remove();
+        }
     }
 
     private static readonly SearchValues<string> _documentMarkers =

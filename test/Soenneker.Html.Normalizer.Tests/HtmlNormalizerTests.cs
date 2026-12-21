@@ -127,4 +127,34 @@ public sealed class HtmlNormalizerTests : HostedUnitTest
         await Assert.That(first.Hash).IsEqualTo(second.Hash);
         await Assert.That(first.Hash.Length).IsEqualTo(16);
     }
+
+    [Test]
+    public async ValueTask Fragment_selectors_see_the_document_after_runtime_elements_are_removed(CancellationToken cancellationToken)
+    {
+        var options = new HtmlNormalizationOptions { RemoveSelectors = { "html > body > p:first-child" } };
+        const string html = "<style>x</style><script>y</script><p>remove</p><p>keep</p>";
+        string normalized = await _normalizer.Normalize(html, options, cancellationToken);
+
+        await Assert.That(normalized).IsEqualTo("<p>keep</p>");
+    }
+
+    [Test]
+    public async ValueTask Fragment_sorting_preserves_values_and_json_ld(CancellationToken cancellationToken)
+    {
+        const string html = """<p z="a&amp;b" id="x" a="1">hi</p><script type=" Application/LD+JSON ">{}</script><script>remove</script>""";
+        const string expected = """<p a="1" z="a&amp;b">hi</p><script type=" Application/LD+JSON ">{}</script>""";
+
+        await Assert.That(await _normalizer.Normalize(html, cancellationToken: cancellationToken)).IsEqualTo(expected);
+    }
+
+    [Test]
+    public async ValueTask Concurrent_fragments_do_not_share_content(CancellationToken cancellationToken)
+    {
+        await Parallel.ForAsync(0, 128, cancellationToken, async (index, token) =>
+        {
+            string html = $"<div>{index}</div><span>{index}</span>";
+            string normalized = await _normalizer.Normalize(html, cancellationToken: token);
+            await Assert.That(normalized).IsEqualTo(html);
+        });
+    }
 }
