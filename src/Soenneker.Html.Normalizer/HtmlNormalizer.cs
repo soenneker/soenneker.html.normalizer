@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -69,7 +70,7 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
         foreach (HtmlNormalizationReplacement replacement in options.Replacements)
             normalized = replacement.Pattern.Replace(normalized, replacement.Replacement);
 
-        if (options.NormalizeLineEndings)
+        if (options.NormalizeLineEndings && normalized.Contains('\r'))
             normalized = normalized.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
         return options.TrimResult ? normalized.Trim() : normalized;
@@ -97,12 +98,18 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
         CancellationToken cancellationToken)
     {
         HtmlParser parser = await _angleSharpParser.Get(AngleSharpContextType.Fast, cancellationToken).NoSync();
-        IHtmlDocument document = await parser.ParseDocumentAsync("<body></body>", cancellationToken).NoSync();
+        cancellationToken.ThrowIfCancellationRequested();
+        IHtmlDocument document = parser.ParseDocument("<body></body>");
         IElement context = document.Body ?? document.CreateElement("body");
         INodeList nodes = parser.ParseFragment(html, context);
 
-        foreach (INode node in nodes.ToArray())
-            context.AppendChild(node);
+        if (nodes.Length == 1)
+            context.AppendChild(nodes[0]);
+        else if (nodes.Length > 1)
+        {
+            foreach (INode node in nodes.ToArray())
+                context.AppendChild(node);
+        }
 
         NormalizeDom(context, options, cancellationToken);
 
@@ -238,11 +245,10 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
         return builder.ToString();
     }
 
-    private static bool LooksLikeDocument(string html) =>
-        html.Contains("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) ||
-        html.Contains("<html", StringComparison.OrdinalIgnoreCase) ||
-        html.Contains("<head", StringComparison.OrdinalIgnoreCase) ||
-        html.Contains("<body", StringComparison.OrdinalIgnoreCase);
+    private static readonly SearchValues<string> _documentMarkers =
+        SearchValues.Create(["<!DOCTYPE", "<html", "<head", "<body"], StringComparison.OrdinalIgnoreCase);
+
+    private static bool LooksLikeDocument(string html) => html.AsSpan().ContainsAny(_documentMarkers);
 
     private static string StripBom(string value) => value.Length > 0 && value[0] == '\uFEFF' ? value[1..] : value;
 }
