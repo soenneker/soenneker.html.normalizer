@@ -65,8 +65,11 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
             ? await NormalizeDocument(input, options, cancellationToken).NoSync()
             : await NormalizeFragment(input, options, cancellationToken).NoSync();
 
-        foreach (HtmlNormalizationReplacement replacement in options.Replacements)
-            normalized = replacement.Pattern.Replace(normalized, replacement.Replacement);
+        if (options.Replacements.Count != 0)
+        {
+            foreach (HtmlNormalizationReplacement replacement in options.Replacements)
+                normalized = replacement.Pattern.Replace(normalized, replacement.Replacement);
+        }
 
         if (options.NormalizeLineEndings && normalized.Contains('\r'))
             normalized = normalized.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
@@ -98,6 +101,10 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
         HtmlParser parser = await _angleSharpParser.Get(AngleSharpContextType.Fast, cancellationToken).NoSync();
         cancellationToken.ThrowIfCancellationRequested();
         bool reuseBody = options.RemoveSelectors.Count == 0;
+        // Selectors must still be evaluated, even for text-only fragments.
+        if (reuseBody && IsCanonicalFragment(html, options.RemoveInterElementWhitespace))
+            return html;
+
         IElement? context = reuseBody ? Interlocked.Exchange(ref _emptyBody, null) : null;
         if (context is null)
         {
@@ -127,6 +134,28 @@ public sealed class HtmlNormalizer : IHtmlNormalizer
         NormalizeDom(context, options, cancellationToken);
 
         return context.InnerHtml;
+    }
+
+    private static bool IsCanonicalFragment(ReadOnlySpan<char> html, bool removeWhitespace)
+    {
+        if (html.IsEmpty)
+            return true;
+
+        if (html[0] == '<')
+        {
+            if (html.StartsWith("<p>") && html.EndsWith("</p>"))
+                html = html[3..^4];
+            else if (html.StartsWith("<div>") && html.EndsWith("</div>"))
+                html = html[5..^6];
+            else if (html.StartsWith("<span>") && html.EndsWith("</span>"))
+                html = html[6..^7];
+            else
+                return false;
+        }
+
+        // Printable ASCII without markup or entities needs no escaping or line-ending changes.
+        return !html.ContainsAny('<', '>', '&') && !html.ContainsAnyExceptInRange(' ', '~') &&
+               (!removeWhitespace || html.IsEmpty || !html.IsWhiteSpace());
     }
 
     private static void NormalizeDom(INode root, HtmlNormalizationOptions options, CancellationToken cancellationToken)

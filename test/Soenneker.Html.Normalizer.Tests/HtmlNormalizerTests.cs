@@ -157,4 +157,19 @@ public sealed class HtmlNormalizerTests : HostedUnitTest
             await Assert.That(normalized).IsEqualTo(html);
         });
     }
+
+    [Test]
+    public async ValueTask Simple_fragments_still_apply_options_and_hash_the_final_result(CancellationToken cancellationToken)
+    {
+        var options = new HtmlNormalizationOptions { TrimResult = false };
+        options.Replacements.Add(new HtmlNormalizationReplacement("hello", "hi\r\nthere"));
+        var result = await _normalizer.NormalizeAndHash("  hello  ", options, cancellationToken);
+        await Assert.That(result.Html).IsEqualTo("  hi\nthere  ");
+        await Assert.That(result.Hash).IsEqualTo(_normalizer.ComputeHash(result.Html));
+        await Assert.That(await _normalizer.Normalize("<p>  </p>", options, cancellationToken)).IsEqualTo("<p></p>");
+        options.RemoveInterElementWhitespace = false;
+        await Assert.That(await _normalizer.Normalize("<p>  </p>", options, cancellationToken)).IsEqualTo("<p>  </p>");
+        options.RemoveSelectors.Add("p");
+        await Assert.That(await _normalizer.Normalize("<p>hello</p>", options, cancellationToken)).IsEqualTo("");
+    }
 }
