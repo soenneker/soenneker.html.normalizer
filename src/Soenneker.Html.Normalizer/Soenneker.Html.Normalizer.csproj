@@ -47,6 +47,6 @@
 
     <ItemGroup>
         <PackageReference Include="Soenneker.AngleSharp.Parser" Version="11.0.180" />
-        <PackageReference Include="Soenneker.Hashing.XxHash" Version="11.0.164" />
+        <PackageReference Include="Soenneker.Hashing.XxHash" Version="11.0.165" />
     </ItemGroup>
 </Project>
